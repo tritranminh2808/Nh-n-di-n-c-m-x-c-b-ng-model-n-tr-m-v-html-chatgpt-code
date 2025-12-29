@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Emotion Recognizer (face-api.js)</title>
+
+  <style>
+    :root{
+      --bg: #0f1724;
+      --panel: #0b1220;
+      --accent: #06b6d4;
+      --muted: #94a3b8;
+      --glass: rgba(255,255,255,0.03);
+    }
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;}
+    body{background:linear-gradient(180deg,#071027 0%, #071427 100%); color:#e6eef6; display:flex; align-items:center; justify-content:center; padding:20px;}
+    .card{width:940px; max-width:96vw; background:var(--panel); border-radius:12px; box-shadow:0 10px 30px rgba(2,6,23,0.6); padding:18px; display:grid; grid-template-columns: 640px 1fr; gap:18px; align-items:start;}
+    .video-wrap{position:relative; background:var(--glass); border-radius:10px; overflow:hidden; min-height:420px; display:flex; align-items:center; justify-content:center;}
+    video{width:100%; height:auto; transform:scaleX(-1);} /* mirror */
+    canvas{position:absolute; top:0; left:0; transform:scaleX(-1);} /* mirror overlay to match video */
+    .controls{display:flex; gap:8px; margin-bottom:8px; align-items:center; flex-wrap:wrap;}
+    .btn{background:transparent;border:1px solid rgba(255,255,255,0.06); padding:8px 12px;border-radius:8px;color:var(--muted);cursor:pointer;}
+    .btn.primary{background:linear-gradient(90deg,var(--accent),#7c3aed); color:white; border:none;}
+    .status{font-size:13px; color:var(--muted); margin-left:6px;}
+    .sidebar{display:flex; flex-direction:column; gap:12px;}
+    .panel{background:linear-gradient(180deg, rgba(255,255,255,0.02), transparent); padding:12px; border-radius:10px; min-height:120px;}
+    h3{margin:0 0 8px 0; font-size:16px;}
+    .bars{display:flex; flex-direction:column; gap:8px;}
+    .bar-row{display:flex; gap:8px; align-items:center;}
+    .label{width:80px; font-size:13px; color:var(--muted);}
+    .bar{flex:1; height:12px; background:rgba(255,255,255,0.06); border-radius:6px; overflow:hidden;}
+    .bar > .fill{height:100%; width:0%; background:linear-gradient(90deg,var(--accent), #60a5fa); border-radius:6px;}
+    .top-expression{font-size:18px; font-weight:700;}
+    .small{font-size:12px; color:var(--muted);}
+    footer{grid-column:1/-1; text-align:center; margin-top:6px; font-size:12px; color:var(--muted);}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div>
+      <div class="controls">
+        <button id="startBtn" class="btn primary">Start camera</button>
+        <button id="stopBtn" class="btn">Stop</button>
+        <div class="status" id="status">Models not loaded</div>
+      </div>
+
+      <div class="video-wrap">
+        <video id="video" autoplay muted playsinline></video>
+        <canvas id="overlay"></canvas>
+      </div>
+    </div>
+
+    <div class="sidebar">
+      <div class="panel">
+        <h3>Top detected emotion</h3>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div>
+            <div class="top-expression" id="topEmotion">—</div>
+            <div class="small" id="topConfidence">—</div>
+          </div>
+          <div style="text-align:right">
+            <div class="small">FPS: <span id="fps">0</span></div>
+            <div class="small">Detections: <span id="dcount">0</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Probabilities</h3>
+        <div class="bars" id="probBars">
+          <!-- bars inserted by JS -->
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Notes</h3>
+        <p class="small">This demo uses face-api.js's Tiny Face Detector + Face Expression model. For best results: good lighting, frontal face, minimal occlusions. Do not claim perfect accuracy. Respect user privacy & obtain consent before using camera data.</p>
+      </div>
+    </div>
+
+    <footer>Face expression recognition — runs in-browser using face-api.js</footer>
+  </div>
+
+  <!-- face-api.js CDN -->
+  <script defer src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+
+  <script>
+  (function(){
+    const MODEL_PATH = '/models'; // change if you place models elsewhere
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const statusEl = document.getElementById('status');
+    const topEmotionEl = document.getElementById('topEmotion');
+    const topConfidenceEl = document.getElementById('topConfidence');
+    const probBars = document.getElementById('probBars');
+    const fpsEl = document.getElementById('fps');
+    const dcountEl = document.getElementById('dcount');
+
+    const expressionsList = ['neutral','happy','sad','angry','fearful','disgusted','surprised'];
+
+    // create UI bars
+    expressionsList.forEach(exp=>{
+      const row = document.createElement('div');
+      row.className = 'bar-row';
+      row.innerHTML = `<div class="label">${exp}</div><div class="bar"><div id="bar-${exp}" class="fill"></div></div><div style="width:40px;text-align:right" id="val-${exp}">0%</div>`;
+      probBars.appendChild(row);
+    });
+
+    let stream = null;
+    let running = false;
+    let detectInterval = null;
+    let lastFrameTime = performance.now();
+    let frameCount = 0;
+    let fps = 0;
+
+    async function loadModels(){
+      statusEl.textContent = 'Loading models...';
+      try{
+        // tiny face detector is fast; faceExpressionNet provides probabilities
+        await faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_PATH);
+        await faceapi.nets.faceExpressionNet.loadFromUri(MODEL_PATH);
+        statusEl.textContent = 'Models loaded';
+      }catch(err){
+        statusEl.textContent = 'Failed to load models. See console for error.';
+        console.error(err);
+        throw err;
+      }
+    }
+
+    async function startCamera(){
+      if (running) return;
+      try{
+        stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+        video.srcObject = stream;
+        await video.play();
+        overlay.width = video.videoWidth;
+        overlay.height = video.videoHeight;
+        running = true;
+        statusEl.textContent = 'Camera running — detecting...';
+        startDetectionLoop();
+      }catch(err){
+        statusEl.textContent = 'Camera access denied or error. Check permissions.';
+        console.error(err);
+      }
+    }
+
+    function stopCamera(){
+      running = false;
+      if(stream){
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      if(detectInterval) { cancelAnimationFrame(detectInterval); detectInterval = null; }
+      statusEl.textContent = 'Stopped';
+      topEmotionEl.textContent = '—';
+      topConfidenceEl.textContent = '—';
+      dcountEl.textContent = '0';
+      expressionsList.forEach(exp=>{
+        document.getElementById(`bar-${exp}`).style.width = '0%';
+        document.getElementById(`val-${exp}`).textContent = '0%';
+      });
+    }
+
+    async function startDetectionLoop(){
+      const displaySize = { width: video.videoWidth, height: video.videoHeight };
+      faceapi.matchDimensions(overlay, displaySize);
+
+      async function onFrame(){
+        if(!running) return;
+        const t0 = performance.now();
+
+        // small box for speed: choose a small input size via TinyFaceDetectorOptions
+        const options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+        let results = [];
+        try{
+          // detect all faces and expressions
+          results = await faceapi.detectAllFaces(video, options).withFaceExpressions();
+        }catch(err){
+          console.error('detection error', err);
+        }
+
+        // update FPS
+        frameCount++;
+        const now = performance.now();
+        if(now - lastFrameTime >= 1000){
+          fps = frameCount;
+          fpsEl.textContent = fps.toString();
+          frameCount = 0;
+          lastFrameTime = now;
+        }
+
+        const ctx = overlay.getContext('2d');
+        ctx.clearRect(0,0,overlay.width,overlay.height);
+
+        if(results && results.length > 0){
+          dcountEl.textContent = results.length;
+          const resizedResults = faceapi.resizeResults(results, displaySize);
+
+          // draw boxes + expressions (face-api has helper to draw expressions)
+          faceapi.draw.drawDetections(overlay, resizedResults);
+          faceapi.draw.drawFaceExpressions(overlay, resizedResults);
+
+          // if multiple faces, choose the one with largest box area
+          let best = resizedResults[0];
+          if(resizedResults.length > 1){
+            best = resizedResults.reduce((a,b)=>{
+              const aa = a.detection.box.width * a.detection.box.height;
+              const bb = b.detection.box.width * b.detection.box.height;
+              return bb>aa ? b : a;
+            });
+          }
+
+          const expr = best.expressions;
+          // compute top expression
+          let top = { name: '—', prob: 0 };
+          expressionsList.forEach(name=>{
+            const p = expr[name] || 0;
+            if(p > top.prob){ top = { name, prob: p }; }
+            // update bars
+            const percent = Math.round((p||0)*100);
+            const fillEl = document.getElementById(`bar-${name}`);
+            if(fillEl) fillEl.style.width = percent + '%';
+            const valEl = document.getElementById(`val-${name}`);
+            if(valEl) valEl.textContent = percent + '%';
+          });
+
+          topEmotionEl.textContent = top.name;
+          topConfidenceEl.textContent = `Confidence: ${(top.prob*100).toFixed(1)}%`;
+        }else{
+          dcountEl.textContent = '0';
+          topEmotionEl.textContent = 'No face';
+          topConfidenceEl.textContent = '—';
+          // clear bars set to 0
+          expressionsList.forEach(exp=>{
+            document.getElementById(`bar-${exp}`).style.width = '0%';
+            document.getElementById(`val-${exp}`).textContent = '0%';
+          });
+        }
+
+        // schedule next frame
+        detectInterval = requestAnimationFrame(onFrame);
+      }
+
+      detectInterval = requestAnimationFrame(onFrame);
+    }
+
+    // wire buttons
+    startBtn.addEventListener('click', async ()=>{
+      try{
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        if(!faceapi.nets.tinyFaceDetector.params || !faceapi.nets.faceExpressionNet.params){
+          await loadModels();
+        }
+        await startCamera();
+      }catch(e){
+        console.error(e);
+      }finally{
+        startBtn.disabled = false;
+      }
+    });
+
+    stopBtn.addEventListener('click', ()=>{
+      stopCamera();
+    });
+
+    // auto-load models but don't start camera
+    (async ()=>{
+      try{
+        await loadModels();
+      }catch(e){
+        console.error(e);
+      }
+    })();
+
+    // cleanup on page unload
+    window.addEventListener('beforeunload', ()=>stopCamera());
+  })();
+  </script>
+</body>
+</html>
